@@ -82,6 +82,99 @@ function M._rename(from, to)
   return true
 end
 
+---@param text string
+---@param position lsp.Position
+---@param position_encoding 'utf-8'|'utf-16'|'utf-32'
+---@return integer
+local function position_to_byte(text, position, position_encoding)
+  local line_start = 1
+  for _ = 1, position.line do
+    local newline = text:find("\n", line_start, true)
+    if not newline then
+      return #text
+    end
+    line_start = newline + 1
+  end
+
+  local line_end = text:find("\n", line_start, true) or (#text + 1)
+  local line = text:sub(line_start, line_end - 1)
+  local ok, byte = pcall(vim.str_byteindex, line, position.character, position_encoding == "utf-16")
+  if not ok then
+    byte = #line
+  end
+  return line_start + byte - 1
+end
+
+---@param path string
+---@param edits lsp.TextEdit[]
+---@param position_encoding 'utf-8'|'utf-16'|'utf-32'
+local function apply_text_edits_to_file(path, edits, position_encoding)
+  local file = assert(io.open(path, "rb"))
+  local text = file:read("*a")
+  file:close()
+
+  local ranges = vim.tbl_map(function(edit)
+    return {
+      start = position_to_byte(text, edit.range.start, position_encoding),
+      finish = position_to_byte(text, edit.range["end"], position_encoding),
+      new_text = edit.newText:gsub("\r\n?", "\n"),
+    }
+  end, edits)
+
+  table.sort(ranges, function(a, b)
+    if a.start ~= b.start then
+      return a.start > b.start
+    end
+    return a.finish > b.finish
+  end)
+
+  for _, range in ipairs(ranges) do
+    text = text:sub(1, range.start) .. range.new_text .. text:sub(range.finish + 1)
+  end
+
+  file = assert(io.open(path, "wb"))
+  file:write(text)
+  file:close()
+end
+
+---@param uri string
+---@param edits lsp.TextEdit[]
+---@param position_encoding 'utf-8'|'utf-16'|'utf-32'
+local function apply_text_edits(uri, edits, position_encoding)
+  local path = vim.uri_to_fname(uri)
+  local existing = vim.fn.bufnr(path)
+  if existing >= 0 and vim.api.nvim_buf_is_loaded(existing) then
+    vim.lsp.util.apply_text_edits(edits, existing, position_encoding)
+    if vim.bo[existing].modified and vim.bo[existing].buftype == "" then
+      vim.api.nvim_buf_call(existing, function()
+        vim.cmd("silent keepalt write!")
+      end)
+    end
+  else
+    apply_text_edits_to_file(path, edits, position_encoding)
+  end
+end
+
+---@param edit lsp.WorkspaceEdit
+---@param position_encoding 'utf-8'|'utf-16'|'utf-32'
+local function apply_workspace_edit_for_rename(edit, position_encoding)
+  if edit.changes then
+    for uri, edits in pairs(edit.changes) do
+      apply_text_edits(uri, edits, position_encoding)
+    end
+  end
+
+  if edit.documentChanges then
+    for _, change in ipairs(edit.documentChanges) do
+      if change.textDocument and change.textDocument.uri and change.edits then
+        apply_text_edits(change.textDocument.uri, change.edits, position_encoding)
+      else
+        vim.lsp.util.apply_workspace_edit({ documentChanges = { change } }, position_encoding)
+      end
+    end
+  end
+end
+
 --- Lets LSP clients know that a file has been renamed
 ---@param from string
 ---@param to string
@@ -97,7 +190,7 @@ function M.on_rename_file(from, to, rename)
     if client.supports_method("workspace/willRenameFiles") then
       local resp = client.request_sync("workspace/willRenameFiles", changes, 1000, 0)
       if resp and resp.result ~= nil then
-        vim.lsp.util.apply_workspace_edit(resp.result, client.offset_encoding)
+        apply_workspace_edit_for_rename(resp.result, client.offset_encoding)
       end
     end
   end
